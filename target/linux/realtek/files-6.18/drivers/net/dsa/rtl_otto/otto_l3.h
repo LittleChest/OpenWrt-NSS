@@ -13,6 +13,7 @@
 #include "otto_dsa.h"
 
 struct seq_file;
+struct socket;
 
 #define MAX_SMACS 64
 #define MAX_DMACS 2048
@@ -113,6 +114,9 @@ struct otto_l3_route {
 	struct pie_rule pr;
 	struct fib_info *fi;
 	bool hw_forward;
+	bool vid_lost;			/* its device has no VID to route in any more */
+	bool waits_for_dev;	/* trapped until its device has a switch port and a VID */
+	bool l2_wait;		/* trapped until the switch learns its gateway */
 	dscp_t dscp;
 	u8 fib_type;
 	struct otto_l3_route_attr attr;
@@ -133,6 +137,10 @@ struct otto_l3_config {
 	 * need a PIE rule to match the destination and point at the next hop.
 	 */
 	bool use_l3_tables;
+	/* Can keep packets on the CPU while rebuilding the FIB. */
+	bool fib_replay;
+	int (*fib_lookup)(struct otto_dsa_priv *priv, u8 families);
+	int (*fib_guard)(struct otto_l3_ctrl *ctrl, bool ipv6, bool enable);
 	/* RTL83xx: a route holds the source MAC entry of the device it goes
 	 * out of, which its DMAC entry names on RTL839x, and the source MAC
 	 * entries are also the MACs whose frames are routed. A route whose
@@ -200,12 +208,30 @@ struct otto_l3_ctrl {
 	struct notifier_block fib_nb;
 	struct notifier_block ne_nb;
 	struct notifier_block nd_nb;
+	struct notifier_block inet6addr_nb;	/* addresses come and go: disable_ipv6 */
 	struct notifier_block sw_nb;	/* VLANs of bridges themselves, for the tag gate */
 	struct delayed_work resync_work;
 	unsigned int resync_delay;
 	bool resync_wanted;
+	spinlock_t lookup_lock;	/* pending counts and lookup bits shared with the notifier */
+	unsigned int fib_pending[2];	/* queued IPv4 and IPv6 events */
+	u8 lookup_blocked;	/* unconfirmed permanent guards under lookup_lock */
+	u8 lookup_lost;		/* no queued work to release these families */
+	u8 lookup_active;	/* last verified temporary guards */
+	bool lookup_dirty;
+	bool replaying;
+	bool prefix_changed;	/* a delete raced the last dump */
+	u8 replay_failed;	/* families with incomplete hardware state */
+	u8 prefix_full;		/* families waiting for space, shared table */
+	struct delayed_work guard_work;
+	u8 guard_want;		/* families to trap, under resource_lock */
+	u8 guard_dirty;		/* hardware state not yet confirmed */
 	struct work_struct fast_age_work;
 	struct work_struct port_work;	/* places the routes of ports again */
+	struct work_struct bridge_work;	/* follows the VIDs of bridges */
+	struct delayed_work l2_wait_work;	/* looks for gateways not learnt yet */
+	unsigned long l2_wait_delay;
+	unsigned long l2_wait_due;	/* when it looks next */
 	atomic64_t ports_changed;
 	struct delayed_work isolation_work;	/* writes PIE routes again */
 	struct otto_l3_gate_rule gate_want[OTTO_L3_GATE_RULES];	/* for the tag gate */
@@ -225,8 +251,16 @@ struct otto_l3_ctrl {
 	unsigned int switch_mac_refs[MAX_SWITCH_MACS];	/* routes holding each */
 	DECLARE_BITMAP(router_mac_bm, MAX_ROUTER_MACS);	/* entries written here */
 	bool prefix_rows_stale;	/* a move failed, the rows are not where we say */
-	bool v4_fwd_off;	/* policy rules keep IPv4 forwarding in software */
-	bool v6_fwd_off;	/* policy rules keep IPv6 forwarding in software */
+	bool v4_fwd_off;	/* IPv4 forwarding stays in software */
+	bool v6_fwd_off;	/* IPv6 forwarding stays in software */
+	bool v4_rules_off;	/* because of the policy rules */
+	bool v6_rules_off;
+	bool fwd_reported;	/* otto_l3_fwd_apply() logs changes from here on */
+	struct work_struct fwd_report_work;	/* logs the state once at probe */
+	bool v4_sysctl_off;	/* because of the forwarding sysctls */
+	bool v6_sysctl_off;
+	struct socket *netconf_sock;	/* tells of netconf changes */
+	struct work_struct fwd_work;	/* reads the forwarding sysctls again */
 	bool fasttrack;	/* only flowtable rules may forward in hardware */
 	/* Shared FIB/flow resources. Lock order: RTNL -> resources -> registers. */
 	struct mutex resource_lock;
@@ -237,6 +271,7 @@ int otto_l3_probe(struct device *dev, struct otto_dsa_priv *priv);
 void otto_l3_remove(struct otto_dsa_priv *priv);
 void otto_l3_fast_aged(struct otto_dsa_priv *priv);
 void otto_l3_port_changed(struct otto_dsa_priv *priv, int port);
+void otto_l3_bridge_changed(struct otto_dsa_priv *priv);
 void otto_l3_isolation_changed(struct otto_dsa_priv *priv);
 /* Get requires RTNL. Put needs no RTNL; remove the PIE rule before calling it. */
 int otto_l3_flow_nexthop_get(struct otto_dsa_priv *priv, struct otto_l3_nexthop *nh,
